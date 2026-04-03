@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PDF to Excel</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <section class="card">
+        <p class="eyebrow">TypeScript App</p>
+        <h1>Convert Multiple PDFs Into One Excel File</h1>
+        <p class="intro">
+          Upload several PDF files and download one workbook. The app creates a
+          summary sheet, a text sheet for each PDF, and extra sheets for tables
+          detected in the document.
+        </p>
+
+        <form action="/convert" method="post" enctype="multipart/form-data">
+          <label class="upload">
+            <span>Select PDF files</span>
+            <input id="pdfs" type="file" name="pdfs" accept="application/pdf" multiple required />
+          </label>
+
+          <p id="selection" class="selection">No files selected.</p>
+
+          <button type="submit">Create Excel Workbook</button>
+        </form>
+
+        <p class="note">
+          Table extraction is best-effort. Image-only or scanned PDFs may need OCR
+          before they produce useful spreadsheet data.
+        </p>
+      </section>
+    </main>
+
+    <script>
+      const input = document.getElementById("pdfs");
+      const selection = document.getElementById("selection");
+
+      input.addEventListener("change", () => {
+        const files = Array.from(input.files || []);
+        selection.textContent = files.length
+          ? files.map((file) => file.name).join(", ")
+          : "No files selected.";
+      });
+    </script>
+  </body>
+</html>
