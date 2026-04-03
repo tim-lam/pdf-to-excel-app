@@ -6,9 +6,11 @@ Small TypeScript app that accepts multiple PDF uploads, reads their content, and
 
 - Accepts multiple PDF files in one upload.
 - Reads embedded PDF content with `pdf-parse`.
-- Creates a `Summary` sheet for all uploaded PDFs.
-- Creates one text sheet per PDF with `page`, `line`, and `text` columns.
-- Creates extra sheets for detected tables when the parser can find them.
+- Creates a `Transactions` sheet with all parsed transactions in one tab.
+- Stores one transaction or entry per row with stable column mapping.
+- Creates a `Security Summary` sheet aggregated from the transaction rows by security.
+- Creates a `Statements` sheet with file-level statement metadata.
+- Creates a `Raw Text` sheet for QA and parser debugging.
 
 ## Main files
 
@@ -35,7 +37,7 @@ yarn start
 ## Notes
 
 - The app reads embedded text from PDFs. If a PDF is scanned or image-only, OCR is needed for reliable extraction.
-- Table extraction is best-effort.
+- The current parser is tailored to Schwab brokerage statement layouts like the samples analyzed in `/Users/tlam/coding/pdf-samples`.
 - The app keeps uploaded files in memory and returns the workbook directly to the browser.
 
 ## Next steps

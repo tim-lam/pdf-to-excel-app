@@ -1,88 +1,169 @@
-import path from 'node:path';
 import { PDFParse } from 'pdf-parse';
 import XLSX from 'xlsx';
-
-type SummaryRow = {
-  fileName: string;
-  pageCount: number;
-  textRowCount: number;
-  tableCount: number;
-  status: string;
-};
-
-type TextRow = {
-  page: number;
-  line: number;
-  text: string;
-};
 
 type UploadedPdf = {
   originalname: string;
   buffer: Buffer;
 };
 
+type StatementRow = {
+  source_file: string;
+  account_number: string;
+  statement_period: string;
+  statement_start: string;
+  statement_end: string;
+  page_count: number;
+  transaction_count: number;
+  status: string;
+};
+
+type TransactionRow = {
+  source_file: string;
+  account_number: string;
+  statement_period: string;
+  statement_start: string;
+  statement_end: string;
+  page: number;
+  section: string;
+  subsection: string;
+  transaction_date: string;
+  process_date: string;
+  activity: string;
+  description: string;
+  security_name: string;
+  symbol: string;
+  quantity: number | null;
+  unit_price: number | null;
+  charges_interest: number | null;
+  amount: number | null;
+  location: string;
+};
+
+type SecuritySummaryRow = {
+  symbol: string;
+  security_name: string;
+  transaction_count: number;
+  total_quantity: number;
+  positive_amount: number;
+  negative_amount: number;
+  net_amount: number;
+  total_charges_interest: number;
+  first_statement_end: string;
+  last_statement_end: string;
+};
+
+type TextRow = {
+  source_file: string;
+  page: number;
+  line: number;
+  text: string;
+};
+
+type StatementMeta = {
+  accountNumber: string;
+  statementPeriod: string;
+  statementStart: string;
+  statementEnd: string;
+};
+
+const TRANSACTION_HEADERS: Array<keyof TransactionRow> = [
+  'source_file',
+  'account_number',
+  'statement_period',
+  'statement_start',
+  'statement_end',
+  'page',
+  'section',
+  'subsection',
+  'transaction_date',
+  'process_date',
+  'activity',
+  'description',
+  'security_name',
+  'symbol',
+  'quantity',
+  'unit_price',
+  'charges_interest',
+  'amount',
+  'location',
+];
+
+const SECURITY_SUMMARY_HEADERS: Array<keyof SecuritySummaryRow> = [
+  'symbol',
+  'security_name',
+  'transaction_count',
+  'total_quantity',
+  'positive_amount',
+  'negative_amount',
+  'net_amount',
+  'total_charges_interest',
+  'first_statement_end',
+  'last_statement_end',
+];
+
+const STATEMENT_HEADERS: Array<keyof StatementRow> = [
+  'source_file',
+  'account_number',
+  'statement_period',
+  'statement_start',
+  'statement_end',
+  'page_count',
+  'transaction_count',
+  'status',
+];
+
+const RAW_TEXT_HEADERS: Array<keyof TextRow> = ['source_file', 'page', 'line', 'text'];
+
+const KNOWN_ACTIVITY_PREFIXES = [
+  'MoneyLink Txn Tfr',
+  'Qual Div Reinvest',
+  'Reinvested Shares',
+  'Credit Interest',
+];
+
 export async function buildWorkbookFromPdfs(files: UploadedPdf[]): Promise<Buffer> {
   const workbook = XLSX.utils.book_new();
-  const summaryRows: SummaryRow[] = [];
+  const statementRows: StatementRow[] = [];
+  const transactionRows: TransactionRow[] = [];
+  const rawTextRows: TextRow[] = [];
 
-  for (const [index, file] of files.entries()) {
-    const baseName = path.parse(file.originalname).name || `pdf-${index + 1}`;
+  for (const file of files) {
     let parser: PDFParse | undefined;
 
     try {
-      parser = new PDFParse({ data: new Uint8Array(file.buffer) });
+      parser = new PDFParse({ data: file.buffer });
       const info = await parser.getInfo();
       const textResult = await parser.getText();
-      const tableResult = await parser.getTable();
+      const pages = textResult.pages.map((page) => ({
+        num: page.num,
+        lines: page.text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
+      }));
 
-      const textRows = flattenTextRows(textResult.pages);
-      const textSheetName = createSheetName(baseName, workbook.SheetNames, 'Text');
-      const textSheetData = textRows.length
-        ? textRows
-        : [{ page: 0, line: 0, text: 'No extractable text found.' }];
+      const meta = extractStatementMeta(pages);
+      const parsedTransactions = extractTransactions(pages, file.originalname, meta);
 
-      XLSX.utils.book_append_sheet(
-        workbook,
-        XLSX.utils.json_to_sheet(textSheetData),
-        textSheetName,
-      );
+      transactionRows.push(...parsedTransactions);
+      rawTextRows.push(...flattenTextRows(file.originalname, textResult.pages));
 
-      let tableCount = 0;
-      for (const page of tableResult.pages) {
-        for (const table of page.tables) {
-          tableCount += 1;
-          const tableSheetName = createSheetName(baseName, workbook.SheetNames, `T${tableCount}`);
-          const tableRows = table.map((row, rowIndex) => {
-            const record: Record<string, string | number> = { page: page.num, row: rowIndex + 1 };
-
-            row.forEach((cell, cellIndex) => {
-              record[`column_${cellIndex + 1}`] = cell;
-            });
-
-            return record;
-          });
-
-          XLSX.utils.book_append_sheet(
-            workbook,
-            XLSX.utils.json_to_sheet(tableRows.length ? tableRows : [{ page: page.num, row: 1 }]),
-            tableSheetName,
-          );
-        }
-      }
-
-      summaryRows.push({
-        fileName: file.originalname,
-        pageCount: info.total,
-        textRowCount: textRows.length,
-        tableCount,
+      statementRows.push({
+        source_file: file.originalname,
+        account_number: meta.accountNumber,
+        statement_period: meta.statementPeriod,
+        statement_start: meta.statementStart,
+        statement_end: meta.statementEnd,
+        page_count: info.total,
+        transaction_count: parsedTransactions.length,
         status: 'processed',
       });
     } catch (error) {
-      summaryRows.push({
-        fileName: file.originalname,
-        pageCount: 0,
-        textRowCount: 0,
-        tableCount: 0,
+      statementRows.push({
+        source_file: file.originalname,
+        account_number: '',
+        statement_period: '',
+        statement_start: '',
+        statement_end: '',
+        page_count: 0,
+        transaction_count: 0,
         status: formatError(error),
       });
     } finally {
@@ -92,16 +173,313 @@ export async function buildWorkbookFromPdfs(files: UploadedPdf[]): Promise<Buffe
     }
   }
 
-  XLSX.utils.book_append_sheet(
+  const securitySummaryRows = buildSecuritySummaryRows(transactionRows);
+
+  appendSheet(
     workbook,
-    XLSX.utils.json_to_sheet(summaryRows),
-    createSheetName('Summary', workbook.SheetNames),
+    'Transactions',
+    transactionRows.length ? transactionRows : [emptyTransactionRow()],
+    TRANSACTION_HEADERS,
+    [24, 14, 24, 14, 14, 8, 24, 20, 14, 14, 22, 36, 28, 12, 12, 12, 14, 14, 28],
+  );
+  appendSheet(
+    workbook,
+    'Security Summary',
+    securitySummaryRows.length ? securitySummaryRows : [emptySecuritySummaryRow()],
+    SECURITY_SUMMARY_HEADERS,
+    [12, 28, 16, 14, 14, 14, 14, 20, 14, 14],
+  );
+  appendSheet(
+    workbook,
+    'Statements',
+    statementRows.length ? statementRows : [emptyStatementRow()],
+    STATEMENT_HEADERS,
+    [28, 14, 24, 14, 14, 12, 16, 20],
+  );
+  appendSheet(
+    workbook,
+    'Raw Text',
+    rawTextRows.length ? rawTextRows : [emptyRawTextRow()],
+    RAW_TEXT_HEADERS,
+    [28, 8, 8, 120],
   );
 
   return XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
 }
 
+function extractStatementMeta(
+  pages: Array<{
+    num: number;
+    lines: string[];
+  }>,
+): StatementMeta {
+  const allLines = pages.flatMap((page) => page.lines);
+  const accountNumber = allLines.find((line) => /^\d{4}-\d{4}$/.test(line)) ?? '';
+  const statementPeriod = extractStatementPeriod(allLines);
+  const { start, end } = normalizeStatementPeriod(statementPeriod);
+
+  return {
+    accountNumber,
+    statementPeriod,
+    statementStart: start,
+    statementEnd: end,
+  };
+}
+
+function extractStatementPeriod(lines: string[]): string {
+  const index = lines.findIndex((line) => line === 'Statement Period');
+  if (index === -1) {
+    return '';
+  }
+
+  const values: string[] = [];
+  for (let cursor = index + 1; cursor < Math.min(index + 4, lines.length); cursor += 1) {
+    const line = lines[cursor];
+    if (
+      !line ||
+      line === 'Page 1 of 6' ||
+      line === 'Page 1 of 8' ||
+      line === 'Account Number' ||
+      /^\d{4}-\d{4}$/.test(line) ||
+      line.includes('Protect your privacy') ||
+      line.includes('CHEUNG LAM')
+    ) {
+      break;
+    }
+    values.push(line);
+    if (line.includes(',') || line.match(/\d{4}$/)) {
+      const joined = values.join(' ').trim();
+      if (joined.includes(' to ') || joined.match(/[A-Za-z]+ \d{1,2}-\d{1,2}, \d{4}$/)) {
+        break;
+      }
+    }
+  }
+
+  return values.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+function normalizeStatementPeriod(period: string): { start: string; end: string } {
+  if (!period) {
+    return { start: '', end: '' };
+  }
+
+  if (period.includes(' to ')) {
+    const [start, end] = period.split(/\s+to\s+/);
+    return { start: normalizeDateString(start), end: normalizeDateString(end) };
+  }
+
+  const rangeMatch = period.match(/^([A-Za-z]+) (\d{1,2})-(\d{1,2}), (\d{4})$/);
+  if (rangeMatch) {
+    const [, month, startDay, endDay, year] = rangeMatch;
+    return {
+      start: normalizeDateString(`${month} ${startDay}, ${year}`),
+      end: normalizeDateString(`${month} ${endDay}, ${year}`),
+    };
+  }
+
+  return { start: normalizeDateString(period), end: normalizeDateString(period) };
+}
+
+function normalizeDateString(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return value;
+  }
+  return date.toISOString().slice(0, 10);
+}
+
+function extractTransactions(
+  pages: Array<{
+    num: number;
+    lines: string[];
+  }>,
+  sourceFile: string,
+  meta: StatementMeta,
+): TransactionRow[] {
+  const rows: TransactionRow[] = [];
+  let currentSection = '';
+  let currentSubsection = '';
+
+  for (const page of pages) {
+    for (const line of page.lines) {
+      if (line.startsWith('Transaction Detail - ')) {
+        currentSection = line.replace('Transaction Detail - ', '').trim();
+        currentSubsection = '';
+        continue;
+      }
+
+      if (!currentSection) {
+        continue;
+      }
+
+      if (line === '...' || line.startsWith('Total ') || line.startsWith('Endnotes For Your Account')) {
+        continue;
+      }
+
+      if (isTransactionSubsection(line)) {
+        currentSubsection = line;
+        continue;
+      }
+
+      if (!startsWithDatePair(line)) {
+        continue;
+      }
+
+      const parsed = parseTransactionLine(line, currentSection, currentSubsection);
+      if (!parsed) {
+        continue;
+      }
+
+      rows.push({
+        source_file: sourceFile,
+        account_number: meta.accountNumber,
+        statement_period: meta.statementPeriod,
+        statement_start: meta.statementStart,
+        statement_end: meta.statementEnd,
+        page: page.num,
+        section: currentSection,
+        subsection: currentSubsection,
+        transaction_date: parsed.transactionDate,
+        process_date: parsed.processDate,
+        activity: parsed.activity,
+        description: parsed.description,
+        security_name: parsed.securityName,
+        symbol: parsed.symbol,
+        quantity: parsed.quantity,
+        unit_price: parsed.unitPrice,
+        charges_interest: parsed.chargesInterest,
+        amount: parsed.amount,
+        location: parsed.location,
+      });
+    }
+  }
+
+  return rows;
+}
+
+function isTransactionSubsection(line: string): boolean {
+  return (
+    line.endsWith('Activity') ||
+    line.endsWith('Activity Detail') ||
+    line === 'Equities Activity'
+  );
+}
+
+function startsWithDatePair(line: string): boolean {
+  return /^\d{2}\/\d{2}\/\d{2}\s+\d{2}\/\d{2}\/\d{2}\s+/.test(line);
+}
+
+function parseTransactionLine(
+  line: string,
+  section: string,
+  subsection: string,
+): {
+  transactionDate: string;
+  processDate: string;
+  activity: string;
+  description: string;
+  securityName: string;
+  symbol: string;
+  quantity: number | null;
+  unitPrice: number | null;
+  chargesInterest: number | null;
+  amount: number | null;
+  location: string;
+} | null {
+  const match = line.match(/^(\d{2}\/\d{2}\/\d{2})\s+(\d{2}\/\d{2}\/\d{2})\s+(.+)$/);
+  if (!match) {
+    return null;
+  }
+
+  const [, transactionDate, processDate, remainder] = match;
+  const numericTokens = remainder.match(/(?:\(?-?[\d,]+(?:\.\d+)?\)?)(?:\s+(?:\(?-?[\d,]+(?:\.\d+)?\)?)){0,3}$/);
+
+  if (section.includes('Purchases & Sales') || subsection === 'Equities Activity') {
+    const purchaseMatch = remainder.match(
+      /^(.*)\s+(\(?-?[\d,]+(?:\.\d+)?\)?)\s+(\(?-?[\d,]+(?:\.\d+)?\)?)\s+(\(?-?[\d,]+(?:\.\d+)?\)?)\s+(\(?-?[\d,]+(?:\.\d+)?\)?)$/,
+    );
+    if (!purchaseMatch) {
+      return null;
+    }
+
+    const [, body, quantity, unitPrice, chargesInterest, amount] = purchaseMatch;
+    const split = splitActivityAndDescription(body);
+    const security = extractSecurity(split.description);
+
+    return {
+      transactionDate,
+      processDate,
+      activity: split.activity,
+      description: split.description,
+      securityName: security.securityName,
+      symbol: security.symbol,
+      quantity: parseMoneyLikeNumber(quantity),
+      unitPrice: parseMoneyLikeNumber(unitPrice),
+      chargesInterest: parseMoneyLikeNumber(chargesInterest),
+      amount: parseMoneyLikeNumber(amount),
+      location: '',
+    };
+  }
+
+  if (!numericTokens) {
+    return null;
+  }
+
+  const amountToken = numericTokens[0].trim().split(/\s+/).pop() ?? '';
+  const body = remainder.slice(0, remainder.length - amountToken.length).trim();
+  const split = splitActivityAndDescription(body);
+  const security = extractSecurity(split.description);
+
+  return {
+    transactionDate,
+    processDate,
+    activity: split.activity,
+    description: split.description,
+    securityName: security.securityName,
+    symbol: security.symbol,
+    quantity: null,
+    unitPrice: null,
+    chargesInterest: null,
+    amount: parseMoneyLikeNumber(amountToken),
+    location: split.location,
+  };
+}
+
+function splitActivityAndDescription(value: string): {
+  activity: string;
+  description: string;
+  location: string;
+} {
+  const prefix = KNOWN_ACTIVITY_PREFIXES.find((candidate) => value.startsWith(candidate));
+  if (prefix) {
+    const description = value.slice(prefix.length).trim();
+    return {
+      activity: prefix,
+      description,
+      location: prefix === 'MoneyLink Txn Tfr' ? description : '',
+    };
+  }
+
+  const tokens = value.split(/\s+/);
+  const activity = tokens.slice(0, Math.min(3, tokens.length)).join(' ');
+  const description = tokens.slice(Math.min(3, tokens.length)).join(' ');
+  return { activity, description, location: '' };
+}
+
+function extractSecurity(description: string): { securityName: string; symbol: string } {
+  const match = description.match(/^(.*?):\s*([A-Z.]+)$/);
+  if (!match) {
+    return { securityName: description, symbol: '' };
+  }
+
+  return {
+    securityName: match[1].trim(),
+    symbol: match[2].trim(),
+  };
+}
+
 function flattenTextRows(
+  sourceFile: string,
   pages: Array<{
     num: number;
     text: string;
@@ -113,6 +491,7 @@ function flattenTextRows(
       .map((line) => line.trim())
       .filter(Boolean)
       .map((line, lineIndex) => ({
+        source_file: sourceFile,
         page: page.num,
         line: lineIndex + 1,
         text: line,
@@ -120,25 +499,161 @@ function flattenTextRows(
   );
 }
 
-function createSheetName(baseName: string, existingNames: string[], suffix?: string): string {
-  const normalizedBase = baseName.replace(/[\\/*?:[\]]/g, ' ').trim() || 'Sheet';
-  const joined = suffix ? `${normalizedBase} ${suffix}` : normalizedBase;
-  const seed = joined.slice(0, 31) || 'Sheet';
+function buildSecuritySummaryRows(rows: TransactionRow[]): SecuritySummaryRow[] {
+  const grouped = new Map<string, SecuritySummaryRow>();
 
-  if (!existingNames.includes(seed)) {
-    return seed;
-  }
+  for (const row of rows) {
+    const securityName = normalizeSecuritySummaryName(row);
+    const key = [row.symbol, securityName].join('|');
+    const existing = grouped.get(key);
 
-  let counter = 2;
-  while (counter < 1000) {
-    const candidate = `${seed.slice(0, 31 - String(counter).length - 1)} ${counter}`;
-    if (!existingNames.includes(candidate)) {
-      return candidate;
+    if (existing) {
+      existing.transaction_count += 1;
+      existing.total_quantity += row.quantity ?? 0;
+      existing.positive_amount += (row.amount ?? 0) > 0 ? row.amount ?? 0 : 0;
+      existing.negative_amount += (row.amount ?? 0) < 0 ? row.amount ?? 0 : 0;
+      existing.net_amount += row.amount ?? 0;
+      existing.total_charges_interest += row.charges_interest ?? 0;
+      existing.first_statement_end = minDate(existing.first_statement_end, row.statement_end);
+      existing.last_statement_end = maxDate(existing.last_statement_end, row.statement_end);
+      continue;
     }
-    counter += 1;
+
+    grouped.set(key, {
+      symbol: row.symbol,
+      security_name: securityName,
+      transaction_count: 1,
+      total_quantity: row.quantity ?? 0,
+      positive_amount: (row.amount ?? 0) > 0 ? row.amount ?? 0 : 0,
+      negative_amount: (row.amount ?? 0) < 0 ? row.amount ?? 0 : 0,
+      net_amount: row.amount ?? 0,
+      total_charges_interest: row.charges_interest ?? 0,
+      first_statement_end: row.statement_end,
+      last_statement_end: row.statement_end,
+    });
   }
 
-  return `Sheet ${Date.now()}`.slice(0, 31);
+  return Array.from(grouped.values()).sort((left, right) =>
+    `${left.symbol}|${left.security_name}`.localeCompare(`${right.symbol}|${right.security_name}`),
+  );
+}
+
+function parseMoneyLikeNumber(value: string): number | null {
+  const normalized = value.replace(/[$,%]/g, '').replace(/,/g, '').trim();
+  if (!normalized) {
+    return null;
+  }
+
+  const negative = normalized.startsWith('(') && normalized.endsWith(')');
+  const numeric = negative ? normalized.slice(1, -1) : normalized;
+  const parsed = Number(numeric);
+
+  if (Number.isNaN(parsed)) {
+    return null;
+  }
+
+  return negative ? -parsed : parsed;
+}
+
+function appendSheet<T extends Record<string, string | number | null>>(
+  workbook: XLSX.WorkBook,
+  name: string,
+  rows: T[],
+  headers: Array<keyof T>,
+  widths: number[],
+): void {
+  const sheet = XLSX.utils.json_to_sheet(rows, { header: headers as string[] });
+  sheet['!cols'] = widths.map((wch) => ({ wch }));
+  XLSX.utils.book_append_sheet(workbook, sheet, name);
+}
+
+function minDate(left: string, right: string): string {
+  if (!left) {
+    return right;
+  }
+  if (!right) {
+    return left;
+  }
+  return left <= right ? left : right;
+}
+
+function maxDate(left: string, right: string): string {
+  if (!left) {
+    return right;
+  }
+  if (!right) {
+    return left;
+  }
+  return left >= right ? left : right;
+}
+
+function emptyTransactionRow(): TransactionRow {
+  return {
+    source_file: '',
+    account_number: '',
+    statement_period: '',
+    statement_start: '',
+    statement_end: '',
+    page: 0,
+    section: '',
+    subsection: '',
+    transaction_date: '',
+    process_date: '',
+    activity: '',
+    description: '',
+    security_name: '',
+    symbol: '',
+    quantity: null,
+    unit_price: null,
+    charges_interest: null,
+    amount: null,
+    location: '',
+  };
+}
+
+function emptySecuritySummaryRow(): SecuritySummaryRow {
+  return {
+    symbol: '',
+    security_name: '',
+    transaction_count: 0,
+    total_quantity: 0,
+    positive_amount: 0,
+    negative_amount: 0,
+    net_amount: 0,
+    total_charges_interest: 0,
+    first_statement_end: '',
+    last_statement_end: '',
+  };
+}
+
+function normalizeSecuritySummaryName(row: TransactionRow): string {
+  const baseName = row.security_name || row.description;
+  if (row.activity === 'Credit Interest') {
+    return baseName.replace(/\s+\d{2}\/\d{2}-\d{2}\/\d{2}$/, '');
+  }
+  return baseName;
+}
+
+function emptyStatementRow(): StatementRow {
+  return {
+    source_file: '',
+    account_number: '',
+    statement_period: '',
+    statement_start: '',
+    statement_end: '',
+    page_count: 0,
+    transaction_count: 0,
+    status: '',
+  };
+}
+
+function emptyRawTextRow(): TextRow {
+  return {
+    source_file: '',
+    page: 0,
+    line: 0,
+    text: '',
+  };
 }
 
 function formatError(error: unknown): string {
