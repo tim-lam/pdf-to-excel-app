@@ -7,9 +7,21 @@ type UploadedPdf = {
 };
 
 type ExistingWorkbookData = {
+  summaryRows: SummaryRow[];
   statementRows: StatementRow[];
   transactionRows: TransactionRow[];
   rawTextRows: TextRow[];
+};
+
+type SummaryRow = {
+  source_file: string;
+  account_number: string;
+  statement_period: string;
+  statement_end: string;
+  asset_class: string;
+  market_value: number | null;
+  percent_of_account: number | null;
+  visual_bar: string;
 };
 
 type StatementRow = {
@@ -107,6 +119,17 @@ const SECURITY_SUMMARY_HEADERS: Array<keyof SecuritySummaryRow> = [
   'last_statement_end',
 ];
 
+const SUMMARY_HEADERS: Array<keyof SummaryRow> = [
+  'source_file',
+  'account_number',
+  'statement_period',
+  'statement_end',
+  'asset_class',
+  'market_value',
+  'percent_of_account',
+  'visual_bar',
+];
+
 const STATEMENT_HEADERS: Array<keyof StatementRow> = [
   'source_file',
   'account_number',
@@ -127,6 +150,14 @@ const KNOWN_ACTIVITY_PREFIXES = [
   'Credit Interest',
 ];
 
+const MODERN_TRANSACTION_PREFIXES = [
+  'Purchase Reinvested Shares',
+  'Dividend Qual. Dividend',
+  'Dividend LT Cap Gain Rein',
+  'Dividend Sttm Cap Gn Rein',
+  'Interest Credit Interest',
+];
+
 export async function buildWorkbookFromPdfs(
   files: UploadedPdf[],
   existingWorkbookBuffer?: Buffer,
@@ -135,6 +166,7 @@ export async function buildWorkbookFromPdfs(
   const existingData = existingWorkbookBuffer
     ? readExistingWorkbook(existingWorkbookBuffer)
     : emptyExistingWorkbookData();
+  const summaryRows: SummaryRow[] = [...existingData.summaryRows];
   const statementRows: StatementRow[] = [...existingData.statementRows];
   const transactionRows: TransactionRow[] = [...existingData.transactionRows];
   const rawTextRows: TextRow[] = [...existingData.rawTextRows];
@@ -152,8 +184,10 @@ export async function buildWorkbookFromPdfs(
       }));
 
       const meta = extractStatementMeta(pages);
+      const parsedSummaryRows = extractSummaryRows(pages, file.originalname, meta);
       const parsedTransactions = extractTransactions(pages, file.originalname, meta);
 
+      summaryRows.push(...parsedSummaryRows);
       transactionRows.push(...parsedTransactions);
       rawTextRows.push(...flattenTextRows(file.originalname, textResult.pages));
 
@@ -185,11 +219,19 @@ export async function buildWorkbookFromPdfs(
     }
   }
 
+  const dedupedSummaryRows = dedupeSummaryRows(summaryRows);
   const dedupedTransactionRows = dedupeTransactionRows(transactionRows);
   const dedupedStatementRows = dedupeStatementRows(statementRows);
   const dedupedRawTextRows = dedupeRawTextRows(rawTextRows);
   const securitySummaryRows = buildSecuritySummaryRows(dedupedTransactionRows);
 
+  appendSheet(
+    workbook,
+    'Summary',
+    dedupedSummaryRows.length ? dedupedSummaryRows : [emptySummaryRow()],
+    SUMMARY_HEADERS,
+    [28, 14, 24, 14, 20, 14, 16, 28],
+  );
   appendSheet(
     workbook,
     'Transactions',
@@ -314,16 +356,65 @@ function extractTransactions(
   const rows: TransactionRow[] = [];
   let currentSection = '';
   let currentSubsection = '';
+  let currentModernDate = '';
 
   for (const page of pages) {
     for (const line of page.lines) {
+      if (line === 'Transaction Details') {
+        currentSection = 'Transaction Details';
+        currentSubsection = '';
+        currentModernDate = '';
+        continue;
+      }
+
       if (line.startsWith('Transaction Detail - ')) {
         currentSection = line.replace('Transaction Detail - ', '').trim();
         currentSubsection = '';
+        currentModernDate = '';
         continue;
       }
 
       if (!currentSection) {
+        continue;
+      }
+
+      if (currentSection === 'Transaction Details') {
+        if (
+          isModernTransactionHeaderLine(line) ||
+          line.startsWith('Total Transactions') ||
+          line.startsWith('Date column represents') ||
+          /^\d{2}\/\d{2}\s+through\s+\d{2}\/\d{2}:/.test(line)
+        ) {
+          continue;
+        }
+
+        if (startsWithModernDate(line)) {
+          currentModernDate = line.slice(0, 5);
+          const parsed = parseModernTransactionLine(
+            line.slice(5).trim(),
+            currentModernDate,
+            sourceFile,
+            meta,
+            page.num,
+          );
+          if (parsed) {
+            rows.push(parsed);
+          }
+          continue;
+        }
+
+        if (currentModernDate && startsWithModernTransactionPrefix(line)) {
+          const parsed = parseModernTransactionLine(
+            line,
+            currentModernDate,
+            sourceFile,
+            meta,
+            page.num,
+          );
+          if (parsed) {
+            rows.push(parsed);
+          }
+        }
         continue;
       }
 
@@ -370,6 +461,78 @@ function extractTransactions(
   }
 
   return rows;
+}
+
+function extractSummaryRows(
+  pages: Array<{
+    num: number;
+    lines: string[];
+  }>,
+  sourceFile: string,
+  meta: StatementMeta,
+): SummaryRow[] {
+  const pageThree = pages.find((page) => page.num === 3);
+  if (!pageThree) {
+    return [];
+  }
+
+  const rows: SummaryRow[] = [];
+  const allLines = pageThree.lines;
+
+  for (const line of allLines) {
+    if (line.startsWith('Total Cash and Cash Investments ')) {
+      const numbers = extractNumberTokens(line);
+      if (numbers.length >= 3) {
+        rows.push(createSummaryRow(sourceFile, meta, 'Cash', numbers[1], numbers[numbers.length - 1]));
+      }
+      continue;
+    }
+
+    const match = line.match(/^(Cash|Equities|Equity Funds|Mutual Funds)\s+\$?\s*([\d,]+(?:\.\d+)?)\s+(\d+)%$/);
+    if (match) {
+      rows.push(createSummaryRow(sourceFile, meta, match[1], match[2], match[3]));
+      continue;
+    }
+
+    const totalEquitiesMatch = line.match(/^Total Equities\s+\$([\d,]+(?:\.\d+)?)\s+\$([\d,]+(?:\.\d+)?)\s+\$([\d,]+(?:\.\d+)?)\s+\$([\d,]+(?:\.\d+)?)\s+(\d+)%$/);
+    if (totalEquitiesMatch) {
+      rows.push(createSummaryRow(sourceFile, meta, 'Equities', totalEquitiesMatch[1], totalEquitiesMatch[5]));
+      continue;
+    }
+
+    const totalMutualFundsMatch = line.match(/^Total Mutual Funds\s+\$([\d,]+(?:\.\d+)?)\s+\$([\d,]+(?:\.\d+)?)\s+\$([\d,]+(?:\.\d+)?)\s+(\d+)%$/);
+    if (totalMutualFundsMatch) {
+      rows.push(createSummaryRow(sourceFile, meta, 'Mutual Funds', totalMutualFundsMatch[1], totalMutualFundsMatch[4]));
+    }
+  }
+
+  return rows;
+}
+
+function extractNumberTokens(line: string): string[] {
+  return Array.from(line.matchAll(/[\d,]+(?:\.\d+)?%?/g)).map((match) => match[0].replace(/%$/, ''));
+}
+
+function isModernTransactionHeaderLine(line: string): boolean {
+  return (
+    line === 'Date Category Action' ||
+    line === 'Symbol/' ||
+    line === 'CUSIP Description Quantity' ||
+    line === 'Price/Rate' ||
+    line === 'per Share($)' ||
+    line === 'Charges/' ||
+    line === 'Interest($) Amount($)' ||
+    line === 'Realized' ||
+    line === 'Gain/(Loss)($)'
+  );
+}
+
+function startsWithModernDate(line: string): boolean {
+  return /^\d{2}\/\d{2}\s+/.test(line);
+}
+
+function startsWithModernTransactionPrefix(line: string): boolean {
+  return MODERN_TRANSACTION_PREFIXES.some((prefix) => line.startsWith(prefix));
 }
 
 function isTransactionSubsection(line: string): boolean {
@@ -458,6 +621,94 @@ function parseTransactionLine(
     amount: parseMoneyLikeNumber(amountToken),
     location: split.location,
   };
+}
+
+function parseModernTransactionLine(
+  line: string,
+  transactionDate: string,
+  sourceFile: string,
+  meta: StatementMeta,
+  page: number,
+): TransactionRow | null {
+  const prefix = MODERN_TRANSACTION_PREFIXES.find((candidate) => line.startsWith(candidate));
+  if (!prefix) {
+    return null;
+  }
+
+  const remainder = line.slice(prefix.length).trim();
+
+  if (prefix === 'Purchase Reinvested Shares') {
+    const match = remainder.match(
+      /^([A-Z0-9.]+)\s+(.+?)\s+(\(?-?[\d,]+(?:\.\d+)?\)?)\s+(\(?-?[\d,]+(?:\.\d+)?\)?)\s+(\(?-?[\d,]+(?:\.\d+)?\)?)$/,
+    );
+    if (!match) {
+      return null;
+    }
+
+    const [, symbol, description, quantity, unitPrice, amount] = match;
+    return {
+      source_file: sourceFile,
+      account_number: meta.accountNumber,
+      statement_period: meta.statementPeriod,
+      statement_start: meta.statementStart,
+      statement_end: meta.statementEnd,
+      page,
+      section: 'Transaction Details',
+      subsection: '',
+      transaction_date: normalizeModernDate(transactionDate, meta.statementEnd),
+      process_date: normalizeModernDate(transactionDate, meta.statementEnd),
+      activity: prefix,
+      description: `${symbol} ${description}`,
+      security_name: description.trim(),
+      symbol: symbol.trim(),
+      quantity: parseMoneyLikeNumber(quantity),
+      unit_price: parseMoneyLikeNumber(unitPrice),
+      charges_interest: null,
+      amount: parseMoneyLikeNumber(amount),
+      location: '',
+    };
+  }
+
+  const interestMatch = remainder.match(/^(.+?)\s+(\(?-?[\d,]+(?:\.\d+)?\)?)$/);
+  if (!interestMatch) {
+    return null;
+  }
+
+  const [, body, amount] = interestMatch;
+  const symbolAndDescription = body.match(/^([A-Z0-9.]+)\s+(.+)$/);
+  const symbol = symbolAndDescription ? symbolAndDescription[1].trim() : '';
+  const description = symbolAndDescription ? symbolAndDescription[2].trim() : body.trim();
+
+  return {
+    source_file: sourceFile,
+    account_number: meta.accountNumber,
+    statement_period: meta.statementPeriod,
+    statement_start: meta.statementStart,
+    statement_end: meta.statementEnd,
+    page,
+    section: 'Transaction Details',
+    subsection: '',
+    transaction_date: normalizeModernDate(transactionDate, meta.statementEnd),
+    process_date: normalizeModernDate(transactionDate, meta.statementEnd),
+    activity: prefix,
+    description: body.trim(),
+    security_name: prefix === 'Interest Credit Interest' ? body.trim() : description,
+    symbol,
+    quantity: null,
+    unit_price: null,
+    charges_interest: null,
+    amount: parseMoneyLikeNumber(amount),
+    location: '',
+  };
+}
+
+function normalizeModernDate(mmdd: string, statementEnd: string): string {
+  const year = statementEnd.slice(0, 4);
+  const [month, day] = mmdd.split('/');
+  if (!year || !month || !day) {
+    return mmdd;
+  }
+  return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
 }
 
 function splitActivityAndDescription(value: string): {
@@ -586,6 +837,7 @@ function readExistingWorkbook(buffer: Buffer): ExistingWorkbookData {
   const workbook = XLSX.read(buffer, { type: 'buffer' });
 
   return {
+    summaryRows: coerceRows<SummaryRow>(workbook, 'Summary', emptySummaryRow),
     statementRows: coerceRows<StatementRow>(workbook, 'Statements', emptyStatementRow),
     transactionRows: coerceRows<TransactionRow>(workbook, 'Transactions', emptyTransactionRow),
     rawTextRows: coerceRows<TextRow>(workbook, 'Raw Text', emptyRawTextRow),
@@ -626,10 +878,25 @@ function isCompletelyEmptyRow<T extends Record<string, string | number | null>>(
 
 function emptyExistingWorkbookData(): ExistingWorkbookData {
   return {
+    summaryRows: [],
     statementRows: [],
     transactionRows: [],
     rawTextRows: [],
   };
+}
+
+function dedupeSummaryRows(rows: SummaryRow[]): SummaryRow[] {
+  return dedupeByKey(
+    rows,
+    (row) =>
+      [
+        row.source_file,
+        row.statement_end,
+        normalizeString(row.asset_class),
+        normalizeNumber(row.market_value),
+        normalizeNumber(row.percent_of_account),
+      ].join('|'),
+  );
 }
 
 function dedupeTransactionRows(rows: TransactionRow[]): TransactionRow[] {
@@ -691,6 +958,27 @@ function buildTransactionKey(row: TransactionRow): string {
     normalizeNumber(row.charges_interest),
     normalizeNumber(row.amount),
   ].join('|');
+}
+
+function createSummaryRow(
+  sourceFile: string,
+  meta: StatementMeta,
+  assetClass: string,
+  marketValue: string,
+  percentOfAccount: string,
+): SummaryRow {
+  const percent = Number(percentOfAccount);
+
+  return {
+    source_file: sourceFile,
+    account_number: meta.accountNumber,
+    statement_period: meta.statementPeriod,
+    statement_end: meta.statementEnd,
+    asset_class: assetClass,
+    market_value: parseMoneyLikeNumber(marketValue),
+    percent_of_account: Number.isNaN(percent) ? null : percent,
+    visual_bar: Number.isNaN(percent) ? '' : '■'.repeat(Math.max(1, Math.round(percent / 4))),
+  };
 }
 
 function normalizeString(value: string): string {
@@ -778,6 +1066,19 @@ function emptyStatementRow(): StatementRow {
     page_count: 0,
     transaction_count: 0,
     status: '',
+  };
+}
+
+function emptySummaryRow(): SummaryRow {
+  return {
+    source_file: '',
+    account_number: '',
+    statement_period: '',
+    statement_end: '',
+    asset_class: '',
+    market_value: null,
+    percent_of_account: null,
+    visual_bar: '',
   };
 }
 
