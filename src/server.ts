@@ -19,26 +19,38 @@ app.get('/health', (_req: Request, res: Response) => {
   res.json({ ok: true });
 });
 
-app.post('/convert', upload.array('pdfs', 25), async (req: Request, res: Response) => {
-  const files = (req.files as Express.Multer.File[] | undefined) ?? [];
+app.post(
+  '/convert',
+  upload.fields([
+    { name: 'pdfs', maxCount: 25 },
+    { name: 'existingWorkbook', maxCount: 1 },
+  ]),
+  async (req: Request, res: Response) => {
+    const uploaded = (req.files as { [fieldname: string]: Express.Multer.File[] } | undefined) ?? {};
+    const files = uploaded.pdfs ?? [];
+    const existingWorkbook = uploaded.existingWorkbook?.[0];
 
-  if (!files.length) {
-    res.status(400).send('Upload at least one PDF file.');
-    return;
-  }
+    if (!files.length) {
+      res.status(400).send('Upload at least one PDF file.');
+      return;
+    }
 
-  const output = await buildWorkbookFromPdfs(
-    files.map((file) => ({
-      originalname: file.originalname,
-      buffer: file.buffer,
-    })),
-  );
-  const fileName = `pdf-conversion-${Date.now()}.xlsx`;
+    const output = await buildWorkbookFromPdfs(
+      files.map((file) => ({
+        originalname: file.originalname,
+        buffer: file.buffer,
+      })),
+      existingWorkbook?.buffer,
+    );
+    const fileName = existingWorkbook
+      ? `pdf-conversion-appended-${Date.now()}.xlsx`
+      : `pdf-conversion-${Date.now()}.xlsx`;
 
-  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-  res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
-  res.send(output);
-});
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.send(output);
+  },
+);
 
 if (require.main === module) {
   app.listen(port, () => {

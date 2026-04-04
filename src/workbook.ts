@@ -6,6 +6,12 @@ type UploadedPdf = {
   buffer: Buffer;
 };
 
+type ExistingWorkbookData = {
+  statementRows: StatementRow[];
+  transactionRows: TransactionRow[];
+  rawTextRows: TextRow[];
+};
+
 type StatementRow = {
   source_file: string;
   account_number: string;
@@ -121,11 +127,17 @@ const KNOWN_ACTIVITY_PREFIXES = [
   'Credit Interest',
 ];
 
-export async function buildWorkbookFromPdfs(files: UploadedPdf[]): Promise<Buffer> {
+export async function buildWorkbookFromPdfs(
+  files: UploadedPdf[],
+  existingWorkbookBuffer?: Buffer,
+): Promise<Buffer> {
   const workbook = XLSX.utils.book_new();
-  const statementRows: StatementRow[] = [];
-  const transactionRows: TransactionRow[] = [];
-  const rawTextRows: TextRow[] = [];
+  const existingData = existingWorkbookBuffer
+    ? readExistingWorkbook(existingWorkbookBuffer)
+    : emptyExistingWorkbookData();
+  const statementRows: StatementRow[] = [...existingData.statementRows];
+  const transactionRows: TransactionRow[] = [...existingData.transactionRows];
+  const rawTextRows: TextRow[] = [...existingData.rawTextRows];
 
   for (const file of files) {
     let parser: PDFParse | undefined;
@@ -173,12 +185,15 @@ export async function buildWorkbookFromPdfs(files: UploadedPdf[]): Promise<Buffe
     }
   }
 
-  const securitySummaryRows = buildSecuritySummaryRows(transactionRows);
+  const dedupedTransactionRows = dedupeTransactionRows(transactionRows);
+  const dedupedStatementRows = dedupeStatementRows(statementRows);
+  const dedupedRawTextRows = dedupeRawTextRows(rawTextRows);
+  const securitySummaryRows = buildSecuritySummaryRows(dedupedTransactionRows);
 
   appendSheet(
     workbook,
     'Transactions',
-    transactionRows.length ? transactionRows : [emptyTransactionRow()],
+    dedupedTransactionRows.length ? dedupedTransactionRows : [emptyTransactionRow()],
     TRANSACTION_HEADERS,
     [24, 14, 24, 14, 14, 8, 24, 20, 14, 14, 22, 36, 28, 12, 12, 12, 14, 14, 28],
   );
@@ -192,14 +207,14 @@ export async function buildWorkbookFromPdfs(files: UploadedPdf[]): Promise<Buffe
   appendSheet(
     workbook,
     'Statements',
-    statementRows.length ? statementRows : [emptyStatementRow()],
+    dedupedStatementRows.length ? dedupedStatementRows : [emptyStatementRow()],
     STATEMENT_HEADERS,
     [28, 14, 24, 14, 14, 12, 16, 20],
   );
   appendSheet(
     workbook,
     'Raw Text',
-    rawTextRows.length ? rawTextRows : [emptyRawTextRow()],
+    dedupedRawTextRows.length ? dedupedRawTextRows : [emptyRawTextRow()],
     RAW_TEXT_HEADERS,
     [28, 8, 8, 120],
   );
@@ -565,6 +580,125 @@ function appendSheet<T extends Record<string, string | number | null>>(
   const sheet = XLSX.utils.json_to_sheet(rows, { header: headers as string[] });
   sheet['!cols'] = widths.map((wch) => ({ wch }));
   XLSX.utils.book_append_sheet(workbook, sheet, name);
+}
+
+function readExistingWorkbook(buffer: Buffer): ExistingWorkbookData {
+  const workbook = XLSX.read(buffer, { type: 'buffer' });
+
+  return {
+    statementRows: coerceRows<StatementRow>(workbook, 'Statements', emptyStatementRow),
+    transactionRows: coerceRows<TransactionRow>(workbook, 'Transactions', emptyTransactionRow),
+    rawTextRows: coerceRows<TextRow>(workbook, 'Raw Text', emptyRawTextRow),
+  };
+}
+
+function coerceRows<T extends Record<string, string | number | null>>(
+  workbook: XLSX.WorkBook,
+  sheetName: string,
+  emptyRowFactory: () => T,
+): T[] {
+  const sheet = workbook.Sheets[sheetName];
+  if (!sheet) {
+    return [];
+  }
+
+  const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
+    defval: null,
+    raw: true,
+  });
+
+  const emptyKeys = Object.keys(emptyRowFactory());
+
+  return rows
+    .map((row) => {
+      const normalized = emptyRowFactory();
+      for (const key of emptyKeys) {
+        normalized[key as keyof T] = (row[key] as T[keyof T]) ?? normalized[key as keyof T];
+      }
+      return normalized;
+    })
+    .filter((row) => !isCompletelyEmptyRow(row));
+}
+
+function isCompletelyEmptyRow<T extends Record<string, string | number | null>>(row: T): boolean {
+  return Object.values(row).every((value) => value === '' || value === 0 || value === null);
+}
+
+function emptyExistingWorkbookData(): ExistingWorkbookData {
+  return {
+    statementRows: [],
+    transactionRows: [],
+    rawTextRows: [],
+  };
+}
+
+function dedupeTransactionRows(rows: TransactionRow[]): TransactionRow[] {
+  return dedupeByKey(rows, buildTransactionKey);
+}
+
+function dedupeStatementRows(rows: StatementRow[]): StatementRow[] {
+  return dedupeByKey(
+    rows,
+    (row) =>
+      [
+        row.source_file,
+        row.account_number,
+        row.statement_start,
+        row.statement_end,
+        row.page_count,
+        row.transaction_count,
+        row.status,
+      ].join('|'),
+  );
+}
+
+function dedupeRawTextRows(rows: TextRow[]): TextRow[] {
+  return dedupeByKey(
+    rows,
+    (row) => [row.source_file, row.page, row.line, normalizeString(row.text)].join('|'),
+  );
+}
+
+function dedupeByKey<T>(rows: T[], keyBuilder: (row: T) => string): T[] {
+  const seen = new Set<string>();
+  const deduped: T[] = [];
+
+  for (const row of rows) {
+    const key = keyBuilder(row);
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    deduped.push(row);
+  }
+
+  return deduped;
+}
+
+function buildTransactionKey(row: TransactionRow): string {
+  return [
+    normalizeString(row.account_number),
+    normalizeString(row.statement_end),
+    normalizeString(row.section),
+    normalizeString(row.subsection),
+    normalizeString(row.transaction_date),
+    normalizeString(row.process_date),
+    normalizeString(row.activity),
+    normalizeString(row.description),
+    normalizeString(row.symbol),
+    normalizeNumber(row.quantity),
+    normalizeNumber(row.unit_price),
+    normalizeNumber(row.charges_interest),
+    normalizeNumber(row.amount),
+  ].join('|');
+}
+
+function normalizeString(value: string): string {
+  return value.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function normalizeNumber(value: number | null): string {
+  return value == null ? '' : value.toFixed(6);
 }
 
 function minDate(left: string, right: string): string {

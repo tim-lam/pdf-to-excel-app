@@ -12,9 +12,9 @@
         <p class="eyebrow">TypeScript App</p>
         <h1>Convert Multiple PDFs Into One Excel File</h1>
         <p class="intro">
-          Upload several PDF files and download one workbook. The app creates a
-          summary sheet, a text sheet for each PDF, and extra sheets for tables
-          detected in the document.
+          Upload several PDF files and download one workbook. If you also upload
+          an existing workbook, the app appends the new transactions to it and
+          recalculates the summary tabs from the combined rows.
         </p>
 
         <form action="/convert" method="post" enctype="multipart/form-data">
@@ -24,6 +24,18 @@
           </label>
 
           <p id="selection" class="selection">No files selected.</p>
+
+          <label class="upload secondary">
+            <span>Optional existing Excel workbook</span>
+            <input
+              id="existingWorkbook"
+              type="file"
+              name="existingWorkbook"
+              accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            />
+          </label>
+
+          <p id="workbookSelection" class="selection">No existing workbook selected.</p>
 
           <button type="submit">Create Excel Workbook</button>
         </form>
@@ -38,12 +50,21 @@
     <script>
       const input = document.getElementById("pdfs");
       const selection = document.getElementById("selection");
+      const workbookInput = document.getElementById("existingWorkbook");
+      const workbookSelection = document.getElementById("workbookSelection");
 
       input.addEventListener("change", () => {
         const files = Array.from(input.files || []);
         selection.textContent = files.length
           ? files.map((file) => file.name).join(", ")
           : "No files selected.";
+      });
+
+      workbookInput.addEventListener("change", () => {
+        const file = workbookInput.files && workbookInput.files[0];
+        workbookSelection.textContent = file
+          ? file.name
+          : "No existing workbook selected.";
       });
     </script>
   </body>
